@@ -1,0 +1,674 @@
+From 4ac0f298eacfdd5bdda0ef774a87c5fe0bb8d55c Mon Sep 17 00:00:00 2001
+From: amir <amirabudubai@gmail.com>
+Date: Sat, 26 Dec 2026 20:28:14 -0600
+Subject: [PATCH v4] Bluetooth: L2CAP: Queue ACL data received before
+ Connection Complete
+
+Controllers with separate event and ACL endpoints can deliver data
+before the host learns the connection handle. Dropping that data can
+lose the first ATT Exchange MTU Request. An LE central has also been
+observed receiving ACL data 12 ms before Connection Complete.
+
+Keep raw ACL fragments and their boundary flags in a per-handle queue
+on the adapter. Expire an unclaimed queue 50 ms after its first packet.
+Once an LE or BR/EDR connection accepts the handle, transfer the queue
+to the L2CAP connection and stop applying that timeout.
+
+Use the same queue during configuration and while waiting for the
+encryption key size. Schedule delivery when the connection is ready
+and recheck readiness before each dequeue. Keep new fragments behind
+any backlog so packets arriving in the same RX batch as confirmation
+cannot overtake earlier data. Reuse the normal reassembly path and
+purge pending data if the peer is blocked during configuration.
+
+Tested with GCC and Clang W=1 Bluetooth builds and 19 synthetic UML
+KUnit cases with lockdep. Hardware testing is still needed. OpenAI
+GPT-6.3 Astra assisted with design, implementation, testing and the
+commit message.
+
+Link: https://lore.kernel.org/linux-bluetooth/CABBYNZKF8LQ-TzTnNkChHBiwLpRbbmi6pZQJ2yF1dNJWTKNqjw@mail.gmail.com/
+Link: https://lore.kernel.org/linux-bluetooth/20261226090255.30379-1-yoan.dimitrov@gmail.com/
+---
+ include/net/bluetooth/bluetooth.h |   1 +
+ include/net/bluetooth/hci_core.h  |   6 +
+ include/net/bluetooth/l2cap.h     |   4 +-
+ net/bluetooth/hci_core.c          |   1 +
+ net/bluetooth/hci_event.c         |   9 +
+ net/bluetooth/hci_sync.c          |   1 +
+ net/bluetooth/l2cap_core.c        | 351 ++++++++++++++++++++++++------
+ 7 files changed, 308 insertions(+), 65 deletions(-)
+
+diff --git a/include/net/bluetooth/bluetooth.h b/include/net/bluetooth/bluetooth.h
+index 777bc1a0336b..fd9593169cbd 100644
+--- a/include/net/bluetooth/bluetooth.h
++++ b/include/net/bluetooth/bluetooth.h
+@@ -596,6 +596,7 @@ struct bt_skb_cb {
+ 	u8 incoming:1;
+ 	u8 pkt_status:2;
+ 	union {
++		u16 acl_flags;
+ 		struct l2cap_ctrl l2cap;
+ 		struct hci_ctrl hci;
+ 		struct mgmt_ctrl mgmt;
+diff --git a/include/net/bluetooth/hci_core.h b/include/net/bluetooth/hci_core.h
+index c3acafaaeb7f..1559390321ec 100644
+--- a/include/net/bluetooth/hci_core.h
++++ b/include/net/bluetooth/hci_core.h
+@@ -535,6 +535,8 @@ struct hci_dev {
+ 	struct delayed_work	le_scan_disable;
+ 
+ 	struct sk_buff_head	rx_q;
++	struct list_head	early_acl;
++	struct delayed_work	early_acl_work;
+ 	struct sk_buff_head	raw_q;
+ 	struct sk_buff_head	cmd_q;
+ 
+@@ -943,6 +945,10 @@ int l2cap_connect_ind(struct hci_dev *hdev, bdaddr_t *bdaddr);
+ int l2cap_disconn_ind(struct hci_conn *hcon);
+ int l2cap_recv_acldata(struct hci_dev *hdev, u16 handle, struct sk_buff *skb,
+ 		       u16 flags);
++void l2cap_early_init(struct hci_dev *hdev);
++void l2cap_early_clear(struct hci_dev *hdev);
++void l2cap_early_drop(struct hci_dev *hdev, u16 handle);
++void l2cap_early_attach(struct hci_conn *hcon);
+ 
+ #if IS_ENABLED(CONFIG_BT_BREDR)
+ int sco_connect_ind(struct hci_dev *hdev, bdaddr_t *bdaddr, __u8 *flags);
+diff --git a/include/net/bluetooth/l2cap.h b/include/net/bluetooth/l2cap.h
+index 627b8c1f342f..d4026af96b24 100644
+--- a/include/net/bluetooth/l2cap.h
++++ b/include/net/bluetooth/l2cap.h
+@@ -652,9 +652,9 @@ struct l2cap_conn {
+ 	struct ida		tx_ida;
+ 	__u8			tx_ident;
+ 
+-	struct sk_buff_head	pending_rx;
++	/* ACL fragments awaiting connection or security confirmation. */
++	struct l2cap_pending_rx	*pending_rx __guarded_by(&lock);
+ 	struct work_struct	pending_rx_work;
+-	bool			pending_rx_blocked __guarded_by(&lock);
+ 
+ 	struct delayed_work	id_addr_timer;
+ 
+diff --git a/net/bluetooth/hci_core.c b/net/bluetooth/hci_core.c
+index 024960e9af66..cddf83235929 100644
+--- a/net/bluetooth/hci_core.c
++++ b/net/bluetooth/hci_core.c
+@@ -2712,6 +2712,7 @@ struct hci_dev *hci_alloc_dev_priv(int sizeof_priv)
+ 	INIT_DELAYED_WORK(&hdev->power_off, hci_power_off);
+ 
+ 	skb_queue_head_init(&hdev->rx_q);
++	l2cap_early_init(hdev);
+ 	skb_queue_head_init(&hdev->cmd_q);
+ 	skb_queue_head_init(&hdev->raw_q);
+ 
+diff --git a/net/bluetooth/hci_event.c b/net/bluetooth/hci_event.c
+index 31cbb4031b91..85994bf967d4 100644
+--- a/net/bluetooth/hci_event.c
++++ b/net/bluetooth/hci_event.c
+@@ -298,6 +298,7 @@ static u8 hci_cc_reset(struct hci_dev *hdev, void *data, struct sk_buff *skb)
+ 	hdev->ssp_debug_mode = 0;
+ 
+ 	hci_dev_lock(hdev);
++	l2cap_early_clear(hdev);
+ 	hci_bdaddr_list_clear(&hdev->le_accept_list);
+ 	hci_bdaddr_list_clear(&hdev->le_resolv_list);
+ 	hci_dev_unlock(hdev);
+@@ -3384,6 +3385,7 @@ static void hci_conn_complete_evt(struct hci_dev *hdev, void *data,
+ 		if (conn->type == ACL_LINK) {
+ 			conn->state = BT_CONFIG;
+ 			hci_conn_hold(conn);
++			l2cap_early_attach(conn);
+ 
+ 			if (!conn->out && !hci_conn_ssp_enabled(conn) &&
+ 			    !hci_find_link_key(hdev, &ev->bdaddr))
+@@ -3597,6 +3599,9 @@ static void hci_disconn_complete_evt(struct hci_dev *hdev, void *data,
+ 
+ 	hci_dev_lock(hdev);
+ 
++	if (!ev->status)
++		l2cap_early_drop(hdev, le16_to_cpu(ev->handle));
++
+ 	conn = hci_conn_hash_lookup_handle(hdev, __le16_to_cpu(ev->handle));
+ 	if (!conn)
+ 		goto unlock;
+@@ -6553,6 +6558,7 @@ static void le_conn_complete_evt(struct hci_dev *hdev, u8 status,
+ 
+ 	/* Drop the connection if it has been aborted */
+ 	if (test_bit(HCI_CONN_CANCEL, conn->flags)) {
++		l2cap_early_drop(hdev, handle);
+ 		hci_conn_drop(conn);
+ 		goto unlock;
+ 	}
+@@ -6564,10 +6570,13 @@ static void le_conn_complete_evt(struct hci_dev *hdev, u8 status,
+ 
+ 	/* Drop the connection if the device is blocked */
+ 	if (hci_bdaddr_list_lookup(&hdev->reject_list, &conn->dst, addr_type)) {
++		l2cap_early_drop(hdev, handle);
+ 		hci_conn_drop(conn);
+ 		goto unlock;
+ 	}
+ 
++	l2cap_early_attach(conn);
++
+ 	/* Unlike outgoing BR/EDR connections, conn->sec_level is not set at
+ 	 * connection request time for LE, so it is still at its
+ 	 * zero-initialized value (BT_SECURITY_SDP) here. Set it to
+diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
+index 1213df28abd8..926e710dbc21 100644
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -6318,6 +6318,7 @@ int hci_dev_close_sync(struct hci_dev *hdev)
+ 	 * this walk.
+ 	 */
+ 	hci_dev_lock(hdev);
++	l2cap_early_clear(hdev);
+ 	list_for_each_entry(conn, &hdev->conn_hash.list, list) {
+ 		disable_delayed_work(&conn->disc_work);
+ 		disable_delayed_work(&conn->auto_accept_work);
+diff --git a/net/bluetooth/l2cap_core.c b/net/bluetooth/l2cap_core.c
+index c2e3327e6c14..71ac79c6035a 100644
+--- a/net/bluetooth/l2cap_core.c
++++ b/net/bluetooth/l2cap_core.c
+@@ -1838,20 +1838,61 @@ static bool l2cap_is_blocked(struct hci_conn *hcon)
+ 				      bdaddr_dst_type(hcon));
+ }
+ 
+-static void l2cap_queue_pending_rx(struct hci_conn *hcon)
++/* The adapter owns unassigned queues under hdev->lock. Once a handle
++ * is assigned, conn->lock protects the queue until it drains.
++ */
++struct l2cap_pending_rx {
++	struct sk_buff_head packets;
++	struct list_head list;
++	unsigned long expires;
++	u16 handle;
++};
++
++static void l2cap_pending_free(struct l2cap_pending_rx *rx)
++{
++	if (!rx)
++		return;
++
++	__skb_queue_purge(&rx->packets);
++	kfree(rx);
++}
++
++static void l2cap_recv_reset(struct l2cap_conn *conn)
++{
++	kfree_skb(conn->rx_skb);
++	conn->rx_skb = NULL;
++	conn->rx_len = 0;
++}
++
++static void l2cap_purge_rx(struct l2cap_conn *conn)
++	__must_hold(&conn->lock)
++{
++	l2cap_recv_reset(conn);
++	l2cap_pending_free(conn->pending_rx);
++	conn->pending_rx = NULL;
++}
++
++static bool l2cap_rx_ready(struct l2cap_conn *conn)
++{
++	/* SMP over BR/EDR also depends on the encryption key size. */
++	return conn->hcon->state == BT_CONNECTED &&
++	       !test_bit(HCI_CONN_ENC_KEY_SIZE_PEND, conn->hcon->flags);
++}
++
++static void l2cap_schedule_pending_rx(struct hci_conn *hcon)
+ 	__must_hold(&hcon->hdev->lock)
+ {
+ 	struct l2cap_conn *conn = hcon->l2cap_data;
+ 
+ 	mutex_lock(&conn->lock);
+ 
+-	if (!skb_queue_empty(&conn->pending_rx)) {
+-		/* Teardown holds hdev->lock while cancelling the worker.
+-		 * Pass the decision under conn->lock to avoid that lock.
+-		 */
+-		conn->pending_rx_blocked = l2cap_is_blocked(hcon);
++	/* Check the reject list here, since the worker cannot take
++	 * hdev->lock while teardown is waiting for it.
++	 */
++	if (l2cap_is_blocked(hcon))
++		l2cap_purge_rx(conn);
++	else if (conn->pending_rx && l2cap_rx_ready(conn))
+ 		queue_work(hcon->hdev->workqueue, &conn->pending_rx_work);
+-	}
+ 
+ 	mutex_unlock(&conn->lock);
+ }
+@@ -1892,7 +1933,7 @@ static void l2cap_conn_ready(struct hci_conn *hcon)
+ 	if (hcon->type == LE_LINK)
+ 		l2cap_le_conn_ready(conn);
+ 
+-	l2cap_queue_pending_rx(hcon);
++	l2cap_schedule_pending_rx(hcon);
+ }
+ 
+ /* Notify sockets that we cannot guaranty reliability anymore */
+@@ -2015,9 +2056,7 @@ static void l2cap_conn_del(struct hci_conn *hcon, int err)
+ 
+ 	mutex_lock(&conn->lock);
+ 
+-	kfree_skb(conn->rx_skb);
+-
+-	skb_queue_purge(&conn->pending_rx);
++	l2cap_purge_rx(conn);
+ 	ida_destroy(&conn->tx_ida);
+ 
+ 	l2cap_unregister_all_users(conn);
+@@ -7720,25 +7759,13 @@ static void l2cap_conless_channel(struct l2cap_conn *conn, __le16 psm,
+ 	kfree_skb(skb);
+ }
+ 
+-static void l2cap_recv_frame(struct l2cap_conn *conn, struct sk_buff *skb,
+-			     bool blocked)
++static void l2cap_recv_frame(struct l2cap_conn *conn, struct sk_buff *skb)
+ 	__must_hold(&conn->lock)
+ {
+ 	struct l2cap_hdr *lh = (void *) skb->data;
+-	struct hci_conn *hcon = conn->hcon;
+ 	u16 cid, len;
+ 	__le16 psm;
+ 
+-	/* Also hold data back while the encryption key size is read, as
+-	 * the security of the link, e.g. for SMP over BR/EDR, depends on it.
+-	 */
+-	if (hcon->state != BT_CONNECTED ||
+-	    test_bit(HCI_CONN_ENC_KEY_SIZE_PEND, hcon->flags)) {
+-		BT_DBG("queueing pending rx skb");
+-		skb_queue_tail(&conn->pending_rx, skb);
+-		return;
+-	}
+-
+ 	skb_pull(skb, L2CAP_HDR_SIZE);
+ 	cid = __le16_to_cpu(lh->cid);
+ 	len = __le16_to_cpu(lh->len);
+@@ -7748,11 +7775,6 @@ static void l2cap_recv_frame(struct l2cap_conn *conn, struct sk_buff *skb,
+ 		return;
+ 	}
+ 
+-	if (blocked) {
+-		kfree_skb(skb);
+-		return;
+-	}
+-
+ 	BT_DBG("len %d, cid 0x%4.4x", len, cid);
+ 
+ 	switch (cid) {
+@@ -7781,22 +7803,31 @@ static void l2cap_recv_frame(struct l2cap_conn *conn, struct sk_buff *skb,
+ 	}
+ }
+ 
+-static void process_pending_rx(struct work_struct *work)
++static void l2cap_recv_acl(struct l2cap_conn *conn, struct sk_buff *skb,
++			   u16 flags) __must_hold(&conn->lock);
++
++static void l2cap_process_pending_rx(struct work_struct *work)
+ {
+ 	struct l2cap_conn *conn = container_of(work, struct l2cap_conn,
+ 					       pending_rx_work);
+-	struct sk_buff *skb;
+ 
+ 	BT_DBG("");
+ 
+ 	mutex_lock(&conn->lock);
+ 
+-	/* l2cap_recv_frame() would queue it all again while the encryption
+-	 * key size is read, l2cap_security_cfm() schedules this once known.
+-	 */
+-	while (!test_bit(HCI_CONN_ENC_KEY_SIZE_PEND, conn->hcon->flags) &&
+-	       (skb = skb_dequeue(&conn->pending_rx)))
+-		l2cap_recv_frame(conn, skb, conn->pending_rx_blocked);
++	while (conn->pending_rx && l2cap_rx_ready(conn)) {
++		struct l2cap_pending_rx *rx = conn->pending_rx;
++		struct sk_buff *skb = __skb_dequeue(&rx->packets);
++		u16 flags = bt_cb(skb)->acl_flags;
++
++		if (skb_queue_empty(&rx->packets)) {
++			conn->pending_rx = NULL;
++			kfree(rx);
++		}
++
++		bt_cb(skb)->acl_flags = 0;
++		l2cap_recv_acl(conn, skb, flags);
++	}
+ 
+ 	mutex_unlock(&conn->lock);
+ }
+@@ -7843,8 +7874,7 @@ static struct l2cap_conn *l2cap_conn_add(struct hci_conn *hcon)
+ 	INIT_DELAYED_WORK(&conn->info_timer, l2cap_info_timeout);
+ 	ida_init(&conn->tx_ida);
+ 
+-	skb_queue_head_init(&conn->pending_rx);
+-	INIT_WORK(&conn->pending_rx_work, process_pending_rx);
++	INIT_WORK(&conn->pending_rx_work, l2cap_process_pending_rx);
+ 	INIT_DELAYED_WORK(&conn->id_addr_timer, l2cap_conn_update_id_addr);
+ 
+ 	conn->disc_reason = HCI_ERROR_REMOTE_USER_TERM;
+@@ -8227,9 +8257,15 @@ static void l2cap_connect_cfm(struct hci_conn *hcon, u8 status)
+ 
+ 	dst_type = bdaddr_dst_type(hcon);
+ 
+-	/* If device is blocked, do not create channels for it */
+-	if (hci_bdaddr_list_lookup(&hdev->reject_list, &hcon->dst, dst_type))
++	/* A peer blocked during configuration will skip l2cap_conn_ready().
++	 * Discard its pending data before returning without creating channels.
++	 */
++	if (hci_bdaddr_list_lookup(&hdev->reject_list, &hcon->dst, dst_type)) {
++		mutex_lock(&conn->lock);
++		l2cap_purge_rx(conn);
++		mutex_unlock(&conn->lock);
+ 		return;
++	}
+ 
+ 	/* Find fixed channels and notify them of the new connection. We
+ 	 * use multiple individual lookups, continuing each time where
+@@ -8551,7 +8587,7 @@ static void l2cap_security_cfm(struct hci_conn *hcon, u8 status, u8 encrypt)
+ 	mutex_unlock(&conn->lock);
+ 
+ 	/* Process data held back while the encryption key size was read */
+-	l2cap_queue_pending_rx(hcon);
++	l2cap_schedule_pending_rx(hcon);
+ }
+ 
+ /* Append fragment into frame respecting the maximum len of rx_skb */
+@@ -8614,13 +8650,6 @@ static int l2cap_recv_len(struct l2cap_conn *conn, struct sk_buff *skb)
+ 	return len;
+ }
+ 
+-static void l2cap_recv_reset(struct l2cap_conn *conn)
+-{
+-	kfree_skb(conn->rx_skb);
+-	conn->rx_skb = NULL;
+-	conn->rx_len = 0;
+-}
+-
+ struct l2cap_conn *l2cap_conn_hold_unless_zero(struct l2cap_conn *c)
+ {
+ 	if (!c)
+@@ -8635,22 +8664,193 @@ struct l2cap_conn *l2cap_conn_hold_unless_zero(struct l2cap_conn *c)
+ }
+ EXPORT_SYMBOL(l2cap_conn_hold_unless_zero);
+ 
++/* Controllers with separate event and data endpoints can deliver ACL
++ * before Connection Complete. Start the timeout with the first packet
++ * for each handle so subsequent packets cannot extend it.
++ */
++#define EARLY_ACL_TIMEOUT	msecs_to_jiffies(50)
++
++static void l2cap_early_free(struct l2cap_pending_rx *rx)
++{
++	list_del(&rx->list);
++	l2cap_pending_free(rx);
++}
++
++static struct l2cap_pending_rx *l2cap_early_lookup(struct hci_dev *hdev,
++						   u16 handle)
++{
++	struct l2cap_pending_rx *rx;
++
++	lockdep_assert_held(&hdev->lock);
++
++	list_for_each_entry(rx, &hdev->early_acl, list) {
++		if (rx->handle != handle)
++			continue;
++
++		/* RX work may run past the deadline before the timer runs. */
++		if (time_before(jiffies, rx->expires))
++			return rx;
++
++		l2cap_early_free(rx);
++		break;
++	}
++
++	return NULL;
++}
++
++void l2cap_early_drop(struct hci_dev *hdev, u16 handle)
++{
++	struct l2cap_pending_rx *rx = l2cap_early_lookup(hdev, handle);
++
++	if (rx)
++		l2cap_early_free(rx);
++}
++
++static void l2cap_early_timeout(struct work_struct *work)
++{
++	struct hci_dev *hdev = container_of(to_delayed_work(work),
++					    struct hci_dev, early_acl_work);
++	struct l2cap_pending_rx *rx, *next;
++	unsigned long now;
++
++	hci_dev_lock(hdev);
++	now = jiffies;
++	list_for_each_entry_safe(rx, next, &hdev->early_acl, list) {
++		/* Entries are ordered by the first packet's deadline. */
++		if (time_before(now, rx->expires)) {
++			queue_delayed_work(hdev->workqueue, &hdev->early_acl_work,
++					   rx->expires - now);
++			break;
++		}
++
++		bt_dev_err_ratelimited(hdev, "ACL packet for unknown connection handle %u",
++				       rx->handle);
++		l2cap_early_free(rx);
++	}
++	hci_dev_unlock(hdev);
++}
++
++void l2cap_early_init(struct hci_dev *hdev)
++{
++	INIT_LIST_HEAD(&hdev->early_acl);
++	INIT_DELAYED_WORK(&hdev->early_acl_work, l2cap_early_timeout);
++}
++
++void l2cap_early_clear(struct hci_dev *hdev)
++{
++	struct l2cap_pending_rx *rx, *next;
++
++	lockdep_assert_held(&hdev->lock);
++
++	cancel_delayed_work(&hdev->early_acl_work);
++	list_for_each_entry_safe(rx, next, &hdev->early_acl, list)
++		l2cap_early_free(rx);
++}
++
++/* Allocate only on the first deferred fragment. A non-NULL queue always
++ * has data waiting for delivery.
++ */
++static int l2cap_queue_acl(struct l2cap_pending_rx **pending,
++			   struct sk_buff *skb, u16 flags)
++{
++	struct l2cap_pending_rx *rx = *pending;
++
++	if (!rx) {
++		rx = kzalloc_obj(*rx);
++		if (!rx)
++			return -ENOMEM;
++
++		INIT_LIST_HEAD(&rx->list);
++		__skb_queue_head_init(&rx->packets);
++		*pending = rx;
++	}
++
++	bt_cb(skb)->acl_flags = flags;
++	__skb_queue_tail(&rx->packets, skb);
++	return 0;
++}
++
++static int l2cap_early_recv(struct hci_dev *hdev, u16 handle,
++			    struct sk_buff *skb, u16 flags)
++{
++	struct l2cap_pending_rx *rx;
++	int err;
++
++	if (!test_bit(HCI_UP, &hdev->flags) || flags > ACL_COMPLETE)
++		return -ENOENT;
++
++	rx = l2cap_early_lookup(hdev, handle);
++	if (!rx && flags == ACL_CONT)
++		return -ENOENT;
++
++	err = l2cap_queue_acl(&rx, skb, flags);
++	if (err)
++		return err;
++
++	if (list_empty(&rx->list)) {
++		rx->handle = handle;
++		rx->expires = jiffies + EARLY_ACL_TIMEOUT;
++		list_add_tail(&rx->list, &hdev->early_acl);
++		queue_delayed_work(hdev->workqueue, &hdev->early_acl_work,
++				   EARLY_ACL_TIMEOUT);
++	}
++
++	return 0;
++}
++
++/* The timeout only covers the wait for a handle. Once assigned, keep
++ * all fragments in arrival order until the connection is ready.
++ */
++void l2cap_early_attach(struct hci_conn *hcon)
++{
++	struct hci_dev *hdev = hcon->hdev;
++	struct l2cap_pending_rx *rx;
++	struct l2cap_conn *conn;
++
++	lockdep_assert_held(&hcon->hdev->lock);
++
++	rx = l2cap_early_lookup(hdev, hcon->handle);
++	if (!rx)
++		return;
++
++	list_del(&rx->list);
++	if (list_empty(&hdev->early_acl))
++		cancel_delayed_work(&hdev->early_acl_work);
++
++	conn = l2cap_conn_add(hcon);
++	if (!conn) {
++		l2cap_pending_free(rx);
++		return;
++	}
++
++	/* No ACL data can reach this connection before handle assignment. */
++	mutex_lock(&conn->lock);
++	conn->pending_rx = rx;
++	mutex_unlock(&conn->lock);
++}
++
+ int l2cap_recv_acldata(struct hci_dev *hdev, u16 handle,
+ 		       struct sk_buff *skb, u16 flags)
+ {
+ 	struct hci_conn *hcon;
+ 	struct l2cap_conn *conn;
+ 	bool blocked;
+-	int len;
++	int err = 0;
++
++	/* Reserved handles can alias the IDs of pending connections. */
++	if (HCI_CONN_HANDLE_UNSET(handle)) {
++		kfree_skb(skb);
++		return -ENOENT;
++	}
+ 
+ 	/* Lock hdev for hci_conn, and race on l2cap_data vs. l2cap_conn_del */
+ 	hci_dev_lock(hdev);
+ 
+ 	hcon = hci_conn_hash_lookup_handle(hdev, handle);
+ 	if (!hcon) {
++		err = l2cap_early_recv(hdev, handle, skb, flags);
+ 		hci_dev_unlock(hdev);
+-		kfree_skb(skb);
+-		return -ENOENT;
++		goto done;
+ 	}
+ 
+ 	lockdep_assert_held(&hcon->hdev->lock);
+@@ -8673,10 +8873,39 @@ int l2cap_recv_acldata(struct hci_dev *hdev, u16 handle,
+ 		return -EINVAL;
+ 	}
+ 
+-	BT_DBG("conn %p len %u flags 0x%x", conn, skb->len, flags);
+-
+ 	mutex_lock(&conn->lock);
+ 
++	if (!conn->hchan || blocked) {
++		l2cap_purge_rx(conn);
++		kfree_skb(skb);
++	} else if (l2cap_rx_ready(conn) && !conn->pending_rx) {
++		l2cap_recv_acl(conn, skb, flags);
++	} else {
++		/* After confirmation, new fragments can arrive before
++		 * pending_rx_work drains the queue.
++		 */
++		err = l2cap_queue_acl(&conn->pending_rx, skb, flags);
++		if (err)
++			l2cap_recv_reset(conn);
++	}
++
++	mutex_unlock(&conn->lock);
++	l2cap_conn_put(conn);
++
++done:
++	if (err)
++		kfree_skb(skb);
++	return err;
++}
++
++static void l2cap_recv_acl(struct l2cap_conn *conn, struct sk_buff *skb,
++			   u16 flags)
++	__must_hold(&conn->lock)
++{
++	int len;
++
++	BT_DBG("conn %p len %u flags 0x%x", conn, skb->len, flags);
++
+ 	switch (flags) {
+ 	case ACL_START:
+ 	case ACL_START_NO_FLUSH:
+@@ -8700,8 +8929,8 @@ int l2cap_recv_acldata(struct hci_dev *hdev, u16 handle,
+ 
+ 		if (len == skb->len) {
+ 			/* Complete frame received */
+-			l2cap_recv_frame(conn, skb, blocked);
+-			goto unlock;
++			l2cap_recv_frame(conn, skb);
++			return;
+ 		}
+ 
+ 		BT_DBG("Start: total len %d, frag len %u", len, skb->len);
+@@ -8724,9 +8953,9 @@ int l2cap_recv_acldata(struct hci_dev *hdev, u16 handle,
+ 			 * setting the socket unreliable.
+ 			 */
+ 			skb->len = len;
+-			l2cap_recv_frame(conn, skb, blocked);
++			l2cap_recv_frame(conn, skb);
+ 			l2cap_conn_unreliable(conn, ECOMM);
+-			goto unlock;
++			return;
+ 		}
+ 
+ 		/* Append fragment into frame (with header) */
+@@ -8774,17 +9003,13 @@ int l2cap_recv_acldata(struct hci_dev *hdev, u16 handle,
+ 			 */
+ 			struct sk_buff *rx_skb = conn->rx_skb;
+ 			conn->rx_skb = NULL;
+-			l2cap_recv_frame(conn, rx_skb, blocked);
++			l2cap_recv_frame(conn, rx_skb);
+ 		}
+ 		break;
+ 	}
+ 
+ drop:
+ 	kfree_skb(skb);
+-unlock:
+-	mutex_unlock(&conn->lock);
+-	l2cap_conn_put(conn);
+-	return 0;
+ }
+ 
+ static struct hci_cb l2cap_cb = {
+
+base-commit: 0c7c851510a20a7151e0df64861ed380f17e07dc
